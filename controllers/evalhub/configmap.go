@@ -16,6 +16,7 @@ import (
 	yamlv3 "gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -38,7 +39,8 @@ type ServiceConfig struct {
 
 // ServiceInitConfig represents the service.init section in config.yaml.
 type ServiceInitConfig struct {
-	TestDataTimeout string `json:"test_data_timeout,omitempty"`
+	TestDataTimeout   string `json:"test_data_timeout,omitempty"`
+	TestDataSizeLimit string `json:"test_data_size_limit,omitempty"`
 }
 
 // DatabaseConfig represents the database configuration in config.yaml
@@ -111,15 +113,21 @@ type SidecarConfig struct {
 	SidecarContainer *SidecarContainerConfig `json:"sidecar_container,omitempty"`
 }
 
+// GenerationConfig configures the collection-generation worker in config.yaml.
+type GenerationConfig struct {
+	RunnerImage string `json:"runner_image"`
+}
+
 // EvalHubConfig represents the eval-hub configuration structure
 type EvalHubConfig struct {
-	Service     ServiceConfig   `json:"service"`
-	Secrets     *SecretsMapping `json:"secrets,omitempty"`
-	EnvMappings EnvMappings     `json:"env_mappings"`
-	Database    *DatabaseConfig `json:"database"`
-	OTEL        *OTELConfig     `json:"otel,omitempty"`
-	Prometheus  map[string]any  `json:"prometheus,omitempty"`
-	Sidecar     *SidecarConfig  `json:"sidecar,omitempty"`
+	Service     ServiceConfig    `json:"service"`
+	Secrets     *SecretsMapping  `json:"secrets,omitempty"`
+	EnvMappings EnvMappings      `json:"env_mappings"`
+	Database    *DatabaseConfig  `json:"database"`
+	OTEL        *OTELConfig      `json:"otel,omitempty"`
+	Prometheus  map[string]any   `json:"prometheus,omitempty"`
+	Sidecar     *SidecarConfig   `json:"sidecar,omitempty"`
+	Generation  GenerationConfig `json:"generation"`
 }
 
 // evalHubConfigMapName returns a ConfigMap name tied to the instance and the
@@ -181,6 +189,9 @@ func (r *EvalHubReconciler) reconcileConfigMapWithData(ctx context.Context, inst
 
 // generateConfigData generates the configuration data for the ConfigMap
 func (r *EvalHubReconciler) generateConfigData(ctx context.Context, instance *evalhubv1.EvalHub) (map[string]string, error) {
+	if err := validateGenerationEnv(instance.Spec.Env); err != nil {
+		return nil, err
+	}
 	evalHubImage, err := images.ResolveImage(ctx, r.Client, images.EvalHubImageKey, r.effectiveOperatorConfigMapName(), r.Namespace, "")
 	if err != nil {
 		return nil, fmt.Errorf("resolving EvalHub image: %w", err)
@@ -194,6 +205,7 @@ func (r *EvalHubReconciler) generateConfigData(ctx context.Context, instance *ev
 			TerminationFile: "/tmp/termination-log",
 			EvalInitImage:   evalHubImage,
 		},
+		// #nosec G101 -- environment variable names and the config keys they map to, no credential values
 		EnvMappings: EnvMappings{
 			"PORT":                        "service.port",
 			"API_HOST":                    "service.host",
@@ -228,7 +240,16 @@ func (r *EvalHubReconciler) generateConfigData(ctx context.Context, instance *ev
 				},
 			},
 		},
+		Generation: GenerationConfig{RunnerImage: evalHubImage},
 	}
+
+	for _, effort := range generationEfforts {
+		for _, limit := range generationLimits {
+			config.EnvMappings[generationEnvName(effort, limit.field)] = "generation.effort_budget." + effort + "." + limit.field
+		}
+	}
+	config.EnvMappings[generationRetentionEnv] = "generation.retention"
+	config.EnvMappings[generationJanitorEnv] = "resource_janitor.interval"
 
 	// Database configuration — always present since the controller validates
 	// that spec.database is set before reaching this point.
@@ -284,20 +305,36 @@ func (r *EvalHubReconciler) generateConfigData(ctx context.Context, instance *ev
 }
 
 func buildServiceInitConfig(spec *evalhubv1.EvalHubInitSpec) (*ServiceInitConfig, error) {
-	if spec == nil || spec.TestDataTimeout == "" {
+	if spec == nil {
 		return nil, nil
 	}
-	d, err := time.ParseDuration(spec.TestDataTimeout)
-	if err != nil {
-		return nil, fmt.Errorf("invalid init.testDataTimeout %q: %w", spec.TestDataTimeout, err)
+	out := &ServiceInitConfig{}
+	if spec.TestDataTimeout != "" {
+		d, err := time.ParseDuration(spec.TestDataTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("invalid init.testDataTimeout %q: %w", spec.TestDataTimeout, err)
+		}
+		if d < 0 {
+			return nil, fmt.Errorf("invalid init.testDataTimeout %q: duration must be greater than, or equal, to zero", spec.TestDataTimeout)
+		}
+		if d > 0 {
+			out.TestDataTimeout = spec.TestDataTimeout
+		}
 	}
-	if d < 0 {
-		return nil, fmt.Errorf("invalid init.testDataTimeout %q: duration must be greater than, or equal, to zero", spec.TestDataTimeout)
+	if spec.TestDataSizeLimit != "" {
+		q, err := resource.ParseQuantity(spec.TestDataSizeLimit)
+		if err != nil {
+			return nil, fmt.Errorf("invalid init.testDataSizeLimit %q: %w", spec.TestDataSizeLimit, err)
+		}
+		if q.Sign() <= 0 {
+			return nil, fmt.Errorf("invalid init.testDataSizeLimit %q: quantity must be greater than zero", spec.TestDataSizeLimit)
+		}
+		out.TestDataSizeLimit = spec.TestDataSizeLimit
 	}
-	if d == 0 {
+	if out.TestDataTimeout == "" && out.TestDataSizeLimit == "" {
 		return nil, nil
 	}
-	return &ServiceInitConfig{TestDataTimeout: spec.TestDataTimeout}, nil
+	return out, nil
 }
 
 func buildOTELConfig(spec *evalhubv1.OTELSpec) (*OTELConfig, error) {
@@ -481,6 +518,30 @@ func generateAuthConfigData() string {
                 apiGroup: trustyai.opendatahub.io
                 resource: collections
                 verb: get
+    - path: /api/v1/evaluations/post-processing
+      mappings:
+        - methods: [post]
+          resources:
+            - rewrites:
+                byHttpHeader:
+                  name: X-Tenant
+              resourceAttributes:
+                namespace: "{{.FromHeader}}"
+                apiGroup: trustyai.opendatahub.io
+                resource: evaluations
+                verb: create
+    - path: /api/v1/evaluations/post-processing/*
+      mappings:
+        - methods: [get, delete]
+          resources:
+            - rewrites:
+                byHttpHeader:
+                  name: X-Tenant
+              resourceAttributes:
+                namespace: "{{.FromHeader}}"
+                apiGroup: trustyai.opendatahub.io
+                resource: evaluations
+                verb: "{{.FromMethod}}"
     - path: /api/v1/evaluations/collections/generation
       mappings:
         - methods: [post]
