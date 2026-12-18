@@ -1,4 +1,4 @@
-FROM registry.redhat.io/ubi9/go-toolset:1.26@sha256:0e3894cea4fc077084245e8aa2befc8a7d91a4f60fbf850f0b5b555cbe62ee26 as builder
+FROM registry.redhat.io/ubi9/go-toolset:1.27@sha256:52315e9945ed5fb419d5f6325303373c4141277634a2791082fe4af52b437293 as builder
 
 WORKDIR /go/src/github.com/trustyai-explainability/trustyai-service-operator
 # Copy the Go Modules manifests
