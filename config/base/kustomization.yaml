@@ -156,6 +156,13 @@ vars:
       apiVersion: v1
     fieldref:
       fieldpath: data.evalhub-provider-atif-image
+  - name: evalhub-provider-promptfoo-image
+    objref:
+      kind: ConfigMap
+      name: config
+      apiVersion: v1
+    fieldref:
+      fieldpath: data.evalhub-provider-promptfoo-image
   - name: evalhub-provider-pyrit-image
     objref:
       kind: ConfigMap
@@ -177,13 +184,6 @@ vars:
       apiVersion: v1
     fieldref:
       fieldpath: data.lmes-pod-image
-  - name: lmes-driver-image
-    objref:
-      kind: ConfigMap
-      name: config
-      apiVersion: v1
-    fieldref:
-      fieldpath: data.lmes-driver-image
   - name: nemo-guardrails-image
     objref:
       kind: ConfigMap
