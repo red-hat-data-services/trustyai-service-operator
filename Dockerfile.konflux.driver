@@ -19,7 +19,7 @@ USER root
 RUN GO111MODULE=on CGO_ENABLED=1 GOOS=linux GOEXPERIMENT=strictfipsruntime \
     go build -tags 'strictfipsruntime netgo' -o /bin/driver ./cmd/lmes_driver/*.go
 
-FROM registry.redhat.io/ubi9-minimal:9.9@sha256:ef035740c07083958046691de352cf88de710866187d28116e9616afb55e8215
+FROM registry.redhat.io/ubi9-minimal:9.9@sha256:66d1fdeeb28ccb47a769750494fddba2b23ddbca7dc3958f67ede3ff1d501b3d
 
 COPY --from=builder /bin/driver /bin/driver
 
